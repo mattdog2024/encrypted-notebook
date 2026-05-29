@@ -39,35 +39,7 @@ export class AutoClassifier {
    * @returns 创建的关键词规则对象
    */
   addKeywordRule(keyword: string, categoryId: string | null, tagIds: string[]): KeywordRule {
-    const id = this.generateId();
-    const now = new Date().toISOString();
-
-    // 插入关键词规则
-    const stmt = (this.db as any).db.prepare(`
-      INSERT INTO keyword_rules (id, keyword, category_id, created_at)
-      VALUES (?, ?, ?, ?)
-    `);
-    stmt.run(id, keyword, categoryId, now);
-
-    // 插入关键词-标签关联
-    if (tagIds.length > 0) {
-      const tagStmt = (this.db as any).db.prepare(`
-        INSERT INTO keyword_tags (keyword_rule_id, tag_id)
-        VALUES (?, ?)
-      `);
-
-      for (const tagId of tagIds) {
-        tagStmt.run(id, tagId);
-      }
-    }
-
-    return {
-      id,
-      keyword,
-      categoryId,
-      tagIds,
-      createdAt: new Date(now)
-    };
+    return this.db.createKeywordRule(keyword, categoryId, tagIds);
   }
 
   /**
@@ -75,24 +47,7 @@ export class AutoClassifier {
    * @returns 关键词规则数组
    */
   getKeywordRules(): KeywordRule[] {
-    const rows = (this.db as any).db.prepare(`
-      SELECT * FROM keyword_rules ORDER BY created_at ASC
-    `).all() as any[];
-
-    return rows.map(row => {
-      // 获取该规则关联的标签 IDs
-      const tagRows = (this.db as any).db.prepare(`
-        SELECT tag_id FROM keyword_tags WHERE keyword_rule_id = ?
-      `).all(row.id) as any[];
-
-      return {
-        id: row.id,
-        keyword: row.keyword,
-        categoryId: row.category_id,
-        tagIds: tagRows.map(tr => tr.tag_id),
-        createdAt: new Date(row.created_at)
-      };
-    });
+    return this.db.getKeywordRules();
   }
 
   /**
@@ -144,10 +99,9 @@ export class AutoClassifier {
    * 推荐分类
    * @param title 笔记标题
    * @param content 笔记内容
-   * @param existingCategories 现有分类列表
    * @returns 推荐的分类，如果没有推荐则返回 null
    */
-  suggestCategory(title: string, content: string, existingCategories: Category[]): Category | null {
+  suggestCategory(title: string, content: string, _existingCategories?: Category[]): Category | null {
     const result = this.analyze(title, content);
     return result.suggestedCategory;
   }
@@ -156,10 +110,9 @@ export class AutoClassifier {
    * 推荐标签
    * @param title 笔记标题
    * @param content 笔记内容
-   * @param existingTags 现有标签列表
    * @returns 推荐的标签数组
    */
-  suggestTags(title: string, content: string, existingTags: Tag[]): Tag[] {
+  suggestTags(title: string, content: string, _existingTags?: Tag[]): Tag[] {
     const result = this.analyze(title, content);
     return result.suggestedTags;
   }
@@ -209,13 +162,5 @@ export class AutoClassifier {
     }
     
     return suggestedTags;
-  }
-
-  /**
-   * 生成唯一 ID
-   * @returns UUID 字符串
-   */
-  private generateId(): string {
-    return `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
   }
 }

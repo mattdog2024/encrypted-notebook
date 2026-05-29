@@ -32,11 +32,12 @@ export class PasswordService {
       throw new Error('User configuration not found');
     }
 
-    // 验证旧密码
+    // 验证旧密码，必须使用该配置创建时保存的 KDF 参数
     const isOldPasswordValid = this.encryptionEngine.verifyPassword(
       oldPassword,
       config.passwordHash,
-      config.salt
+      config.salt,
+      config.kdfIterations
     );
 
     if (!isOldPasswordValid) {
@@ -44,10 +45,12 @@ export class PasswordService {
     }
 
     try {
+      const newKdfOptions = EncryptionEngine.DEFAULT_KDF_OPTIONS;
+
       // 派生旧密钥和新密钥
-      const oldKey = this.encryptionEngine.deriveKey(oldPassword, config.salt);
+      const oldKey = this.encryptionEngine.deriveKey(oldPassword, config.salt, config.kdfIterations);
       const newSalt = this.encryptionEngine.generateSalt();
-      const newKey = this.encryptionEngine.deriveKey(newPassword, newSalt);
+      const newKey = this.encryptionEngine.deriveKey(newPassword, newSalt, newKdfOptions.iterations);
 
       // 获取所有笔记的加密数据
       const encryptedNotes = this.databaseService.getAllNotesEncryptedData();
@@ -60,7 +63,7 @@ export class PasswordService {
       );
 
       // 生成新密码哈希
-      const newPasswordHash = this.encryptionEngine.hashPassword(newPassword, newSalt);
+      const newPasswordHash = this.encryptionEngine.hashPassword(newPassword, newSalt, newKdfOptions.iterations);
 
       // 在数据库事务中更新密码和所有笔记
       // 如果失败会自动回滚
@@ -68,6 +71,8 @@ export class PasswordService {
         config.passwordHash,
         newPasswordHash,
         newSalt,
+        newKdfOptions.iterations,
+        newKdfOptions.version,
         reEncryptedNotes
       );
     } catch (error) {
@@ -94,7 +99,8 @@ export class PasswordService {
     return this.encryptionEngine.verifyPassword(
       password,
       config.passwordHash,
-      config.salt
+      config.salt,
+      config.kdfIterations
     );
   }
 }

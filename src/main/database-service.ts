@@ -2,7 +2,8 @@ import Database from 'better-sqlite3';
 import { join, dirname } from 'path';
 import { mkdirSync, existsSync } from 'fs';
 import { app } from 'electron';
-import { EncryptedData } from './encryption-engine';
+import { randomUUID } from 'crypto';
+import { EncryptedData, EncryptionEngine } from './encryption-engine';
 
 /**
  * 笔记接口
@@ -40,9 +41,19 @@ export interface Category {
 export interface UserConfig {
   passwordHash: string;
   salt: string;
-  encryptionKey: string;
   failedAttempts: number;
   lockUntil: Date | null;
+  kdfAlgorithm: 'pbkdf2-sha256';
+  kdfIterations: number;
+  kdfVersion: number;
+}
+
+export interface KeywordRuleRecord {
+  id: string;
+  keyword: string;
+  categoryId: string | null;
+  tagIds: string[];
+  createdAt: Date;
 }
 
 /**
@@ -53,13 +64,8 @@ export class DatabaseService {
   private db: Database.Database;
 
   constructor(dbPath?: string) {
-    // 数据库放在程序根目录下
-    // 开发环境：项目根目录
-    // 生产环境：程序所在目录
-    const defaultPath = app.isPackaged
-      ? join(dirname(app.getPath('exe')), 'notebook.db')  // 生产环境：程序所在目录
-      : join(app.getAppPath(), 'notebook.db');            // 开发环境：项目根目录
-    
+    // 默认数据库放在 Electron 用户数据目录中，避免生产环境安装目录无写权限或升级覆盖数据。
+    const defaultPath = join(app.getPath('userData'), 'notebook.db');
     const path = dbPath || defaultPath;
     
     // 确保目录存在
@@ -69,11 +75,12 @@ export class DatabaseService {
     }
     
     this.db = new Database(path);
+    this.db.pragma('foreign_keys = ON');
     this.initialize();
   }
 
   /**
-   * 初始化数据库，创建所有必要的表
+   * 初始化数据库，创建所有必要的表并执行轻量迁移
    */
   initialize(): void {
     // 用户配置表
@@ -82,13 +89,17 @@ export class DatabaseService {
         id INTEGER PRIMARY KEY DEFAULT 1,
         password_hash TEXT NOT NULL,
         salt TEXT NOT NULL,
-        encryption_key TEXT NOT NULL,
         failed_attempts INTEGER DEFAULT 0,
         lock_until TEXT,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        kdf_algorithm TEXT NOT NULL DEFAULT 'pbkdf2-sha256',
+        kdf_iterations INTEGER NOT NULL DEFAULT ${EncryptionEngine.DEFAULT_KDF_OPTIONS.iterations},
+        kdf_version INTEGER NOT NULL DEFAULT ${EncryptionEngine.DEFAULT_KDF_OPTIONS.version}
       )
     `);
+
+    this.migrateUserConfigSchema();
 
     // 分类表
     this.db.exec(`
@@ -166,6 +177,26 @@ export class DatabaseService {
     `);
   }
 
+  private migrateUserConfigSchema(): void {
+    const columns = this.db.prepare('PRAGMA table_info(user_config)').all() as Array<{ name: string }>;
+    const columnNames = new Set(columns.map(column => column.name));
+
+    if (!columnNames.has('kdf_algorithm')) {
+      this.db.exec("ALTER TABLE user_config ADD COLUMN kdf_algorithm TEXT NOT NULL DEFAULT 'pbkdf2-sha256'");
+    }
+
+    if (!columnNames.has('kdf_iterations')) {
+      this.db.exec(`ALTER TABLE user_config ADD COLUMN kdf_iterations INTEGER NOT NULL DEFAULT ${EncryptionEngine.DEFAULT_KDF_OPTIONS.iterations}`);
+      // 旧版本固定使用 100000 次 PBKDF2；迁移已有配置时保留旧参数，避免用户无法登录。
+      this.db.prepare('UPDATE user_config SET kdf_iterations = ? WHERE kdf_iterations = ?').run(100000, EncryptionEngine.DEFAULT_KDF_OPTIONS.iterations);
+    }
+
+    if (!columnNames.has('kdf_version')) {
+      this.db.exec(`ALTER TABLE user_config ADD COLUMN kdf_version INTEGER NOT NULL DEFAULT ${EncryptionEngine.DEFAULT_KDF_OPTIONS.version}`);
+      this.db.prepare('UPDATE user_config SET kdf_version = 1 WHERE kdf_version = ?').run(EncryptionEngine.DEFAULT_KDF_OPTIONS.version);
+    }
+  }
+
   /**
    * 获取用户配置
    * @returns 用户配置对象，如果不存在则返回 null
@@ -180,28 +211,42 @@ export class DatabaseService {
     return {
       passwordHash: row.password_hash,
       salt: row.salt,
-      encryptionKey: row.encryption_key,
       failedAttempts: row.failed_attempts,
-      lockUntil: row.lock_until ? new Date(row.lock_until) : null
+      lockUntil: row.lock_until ? new Date(row.lock_until) : null,
+      kdfAlgorithm: row.kdf_algorithm || EncryptionEngine.DEFAULT_KDF_OPTIONS.algorithm,
+      kdfIterations: row.kdf_iterations || EncryptionEngine.DEFAULT_KDF_OPTIONS.iterations,
+      kdfVersion: row.kdf_version || EncryptionEngine.DEFAULT_KDF_OPTIONS.version
     };
   }
 
   /**
-   * 保存用户配置
+   * 保存用户配置。注意：不会保存派生加密密钥，避免数据库泄露后直接暴露解密材料。
    * @param config 用户配置对象
    */
   saveUserConfig(config: UserConfig): void {
     const stmt = this.db.prepare(`
-      INSERT OR REPLACE INTO user_config (id, password_hash, salt, encryption_key, failed_attempts, lock_until, updated_at)
-      VALUES (1, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+      INSERT OR REPLACE INTO user_config (
+        id,
+        password_hash,
+        salt,
+        failed_attempts,
+        lock_until,
+        updated_at,
+        kdf_algorithm,
+        kdf_iterations,
+        kdf_version
+      )
+      VALUES (1, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?)
     `);
 
     stmt.run(
       config.passwordHash,
       config.salt,
-      config.encryptionKey,
       config.failedAttempts,
-      config.lockUntil ? config.lockUntil.toISOString() : null
+      config.lockUntil ? config.lockUntil.toISOString() : null,
+      config.kdfAlgorithm,
+      config.kdfIterations,
+      config.kdfVersion
     );
   }
 
@@ -232,6 +277,7 @@ export class DatabaseService {
   ): Note {
     const id = this.generateId();
     const now = new Date().toISOString();
+    const title = this.normalizeRequiredText(note.title, 'Note title', 200);
 
     const stmt = this.db.prepare(`
       INSERT INTO notes (id, title, content, iv, auth_tag, category_id, created_at, updated_at)
@@ -240,7 +286,7 @@ export class DatabaseService {
 
     stmt.run(
       id,
-      note.title,
+      title,
       encryptedData.ciphertext,
       encryptedData.iv,
       encryptedData.authTag,
@@ -251,7 +297,7 @@ export class DatabaseService {
 
     return {
       id,
-      title: note.title,
+      title,
       content: note.content,
       categoryId: note.categoryId,
       createdAt: new Date(now),
@@ -277,7 +323,7 @@ export class DatabaseService {
 
     if (updates.title !== undefined) {
       fields.push('title = ?');
-      values.push(updates.title);
+      values.push(this.normalizeRequiredText(updates.title, 'Note title', 200));
     }
 
     if (encryptedData) {
@@ -349,11 +395,12 @@ export class DatabaseService {
    * @returns 匹配的笔记数组，按修改时间降序排列
    */
   searchNotes(query: string): Note[] {
+    const normalizedQuery = query.trim();
     const rows = this.db.prepare(`
       SELECT * FROM notes 
       WHERE title LIKE ? 
       ORDER BY updated_at DESC
-    `).all(`%${query}%`) as any[];
+    `).all(`%${normalizedQuery}%`) as any[];
     
     return rows.map(row => this.mapRowToNote(row));
   }
@@ -390,11 +437,24 @@ export class DatabaseService {
   }
 
   /**
+   * 获取单篇笔记的加密数据
+   */
+  getNoteEncryptedDataById(id: string): { id: string; encryptedData: EncryptedData } | null {
+    const row = this.db.prepare('SELECT id, content, iv, auth_tag FROM notes WHERE id = ?').get(id) as any;
+
+    if (!row) {
+      return null;
+    }
+
+    return this.mapRowToEncryptedData(row);
+  }
+
+  /**
    * 生成唯一 ID
    * @returns UUID 字符串
    */
   private generateId(): string {
-    return `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+    return randomUUID();
   }
 
   /**
@@ -413,6 +473,31 @@ export class DatabaseService {
     };
   }
 
+  private mapRowToEncryptedData(row: any): { id: string; encryptedData: EncryptedData } {
+    return {
+      id: row.id,
+      encryptedData: {
+        ciphertext: row.content,
+        iv: row.iv,
+        authTag: row.auth_tag
+      }
+    };
+  }
+
+  private normalizeRequiredText(value: string, fieldName: string, maxLength: number): string {
+    const normalized = value.trim();
+
+    if (!normalized) {
+      throw new Error(`${fieldName} cannot be empty`);
+    }
+
+    if (normalized.length > maxLength) {
+      throw new Error(`${fieldName} cannot exceed ${maxLength} characters`);
+    }
+
+    return normalized;
+  }
+
   /**
    * 创建分类
    * @param name 分类名称
@@ -421,17 +506,18 @@ export class DatabaseService {
   createCategory(name: string): Category {
     const id = this.generateId();
     const now = new Date().toISOString();
+    const normalizedName = this.normalizeRequiredText(name, 'Category name', 50);
 
     const stmt = this.db.prepare(`
       INSERT INTO categories (id, name, created_at)
       VALUES (?, ?, ?)
     `);
 
-    stmt.run(id, name, now);
+    stmt.run(id, normalizedName, now);
 
     return {
       id,
-      name,
+      name: normalizedName,
       createdAt: new Date(now)
     };
   }
@@ -443,11 +529,12 @@ export class DatabaseService {
    * @returns 更新后的分类对象
    */
   updateCategory(id: string, name: string): Category {
+    const normalizedName = this.normalizeRequiredText(name, 'Category name', 50);
     const stmt = this.db.prepare(`
       UPDATE categories SET name = ? WHERE id = ?
     `);
 
-    stmt.run(name, id);
+    stmt.run(normalizedName, id);
 
     const row = this.db.prepare('SELECT * FROM categories WHERE id = ?').get(id) as any;
     
@@ -500,17 +587,18 @@ export class DatabaseService {
   createTag(name: string): Tag {
     const id = this.generateId();
     const now = new Date().toISOString();
+    const normalizedName = this.normalizeRequiredText(name, 'Tag name', 50);
 
     const stmt = this.db.prepare(`
       INSERT INTO tags (id, name, created_at)
       VALUES (?, ?, ?)
     `);
 
-    stmt.run(id, name, now);
+    stmt.run(id, normalizedName, now);
 
     return {
       id,
-      name,
+      name: normalizedName,
       createdAt: new Date(now)
     };
   }
@@ -585,20 +673,74 @@ export class DatabaseService {
   }
 
   /**
+   * 创建关键词规则
+   */
+  createKeywordRule(keyword: string, categoryId: string | null, tagIds: string[]): KeywordRuleRecord {
+    const id = this.generateId();
+    const now = new Date().toISOString();
+    const normalizedKeyword = this.normalizeRequiredText(keyword, 'Keyword', 100);
+
+    const transaction = this.db.transaction(() => {
+      this.db.prepare(`
+        INSERT INTO keyword_rules (id, keyword, category_id, created_at)
+        VALUES (?, ?, ?, ?)
+      `).run(id, normalizedKeyword, categoryId, now);
+
+      if (tagIds.length > 0) {
+        const tagStmt = this.db.prepare(`
+          INSERT INTO keyword_tags (keyword_rule_id, tag_id)
+          VALUES (?, ?)
+        `);
+
+        for (const tagId of [...new Set(tagIds)]) {
+          tagStmt.run(id, tagId);
+        }
+      }
+    });
+
+    transaction();
+
+    return {
+      id,
+      keyword: normalizedKeyword,
+      categoryId,
+      tagIds: [...new Set(tagIds)],
+      createdAt: new Date(now)
+    };
+  }
+
+  /**
+   * 获取所有关键词规则
+   */
+  getKeywordRules(): KeywordRuleRecord[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM keyword_rules ORDER BY created_at ASC
+    `).all() as any[];
+
+    const tagStmt = this.db.prepare(`
+      SELECT tag_id FROM keyword_tags WHERE keyword_rule_id = ?
+    `);
+
+    return rows.map(row => {
+      const tagRows = tagStmt.all(row.id) as any[];
+
+      return {
+        id: row.id,
+        keyword: row.keyword,
+        categoryId: row.category_id,
+        tagIds: tagRows.map(tr => tr.tag_id),
+        createdAt: new Date(row.created_at)
+      };
+    });
+  }
+
+  /**
    * 获取所有笔记的加密数据（用于密码修改）
    * @returns 包含笔记 ID 和加密数据的数组
    */
   getAllNotesEncryptedData(): Array<{ id: string; encryptedData: EncryptedData }> {
     const rows = this.db.prepare('SELECT id, content, iv, auth_tag FROM notes').all() as any[];
-    
-    return rows.map(row => ({
-      id: row.id,
-      encryptedData: {
-        ciphertext: row.content,
-        iv: row.iv,
-        authTag: row.auth_tag
-      }
-    }));
+    return rows.map(row => this.mapRowToEncryptedData(row));
   }
 
   /**
@@ -607,6 +749,8 @@ export class DatabaseService {
    * @param oldPasswordHash 旧密码哈希
    * @param newPasswordHash 新密码哈希
    * @param newSalt 新盐值
+   * @param newKdfIterations 新 PBKDF2 迭代次数
+   * @param newKdfVersion 新 KDF 版本
    * @param reEncryptedNotes 重新加密的笔记数据
    * @throws 如果旧密码验证失败或重新加密过程出错
    */
@@ -614,6 +758,8 @@ export class DatabaseService {
     oldPasswordHash: string,
     newPasswordHash: string,
     newSalt: string,
+    newKdfIterations: number,
+    newKdfVersion: number,
     reEncryptedNotes: Array<{ id: string; encryptedData: EncryptedData }>
   ): void {
     // 验证旧密码
@@ -644,11 +790,16 @@ export class DatabaseService {
         // 更新用户配置
         const updateConfigStmt = this.db.prepare(`
           UPDATE user_config 
-          SET password_hash = ?, salt = ?, updated_at = CURRENT_TIMESTAMP
+          SET password_hash = ?,
+              salt = ?,
+              kdf_algorithm = 'pbkdf2-sha256',
+              kdf_iterations = ?,
+              kdf_version = ?,
+              updated_at = CURRENT_TIMESTAMP
           WHERE id = 1
         `);
 
-        updateConfigStmt.run(newPasswordHash, newSalt);
+        updateConfigStmt.run(newPasswordHash, newSalt, newKdfIterations, newKdfVersion);
       } catch (error) {
         // 事务会自动回滚
         throw new Error(`Password change failed: ${error instanceof Error ? error.message : 'Unknown error'}`);

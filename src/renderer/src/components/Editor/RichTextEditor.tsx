@@ -19,6 +19,21 @@ interface RichTextEditorProps {
   placeholder?: string;
 }
 
+const isSafeUrl = (url: string) => {
+  const trimmedUrl = url.trim();
+
+  if (trimmedUrl.startsWith('#')) {
+    return true;
+  }
+
+  try {
+    const parsed = new URL(trimmedUrl);
+    return ['http:', 'https:', 'mailto:'].includes(parsed.protocol);
+  } catch {
+    return false;
+  }
+};
+
 const RichTextEditor: React.FC<RichTextEditorProps> = ({
   content,
   onChange,
@@ -31,8 +46,11 @@ const RichTextEditor: React.FC<RichTextEditorProps> = ({
       }),
       Link.configure({
         openOnClick: false,
+        validate: isSafeUrl,
         HTMLAttributes: {
           class: 'text-primary underline cursor-pointer',
+          rel: 'noopener noreferrer',
+          target: '_blank',
         },
       }),
       Placeholder.configure({
@@ -49,6 +67,11 @@ const RichTextEditor: React.FC<RichTextEditorProps> = ({
       },
     },
   });
+
+  useEffect(() => {
+    if (!editor || editor.getHTML() === content) return;
+    editor.commands.setContent(content, false);
+  }, [content, editor]);
 
   // Handle Ctrl+Shift+V for plain text paste
   useEffect(() => {
@@ -71,10 +94,10 @@ const RichTextEditor: React.FC<RichTextEditorProps> = ({
     };
 
     const editorElement = editor.view.dom;
-    editorElement.addEventListener('keydown', handleKeyDown as any);
+    editorElement.addEventListener('keydown', handleKeyDown);
     
     return () => {
-      editorElement.removeEventListener('keydown', handleKeyDown as any);
+      editorElement.removeEventListener('keydown', handleKeyDown);
     };
   }, [editor]);
 
@@ -89,14 +112,21 @@ const RichTextEditor: React.FC<RichTextEditorProps> = ({
       return;
     }
 
+    const normalizedUrl = url.trim();
+
     // empty
-    if (url === '') {
+    if (normalizedUrl === '') {
       editor.chain().focus().extendMarkRange('link').unsetLink().run();
       return;
     }
 
+    if (!isSafeUrl(normalizedUrl)) {
+      alert('链接地址不安全，仅支持 http、https、mailto 或 #锚点链接。');
+      return;
+    }
+
     // update link
-    editor.chain().focus().extendMarkRange('link').setLink({ href: url }).run();
+    editor.chain().focus().extendMarkRange('link').setLink({ href: normalizedUrl }).run();
   }, [editor]);
 
   if (!editor) {

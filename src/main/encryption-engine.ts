@@ -1,4 +1,4 @@
-import { createHash, pbkdf2Sync, randomBytes, createCipheriv, createDecipheriv } from 'crypto';
+import { pbkdf2Sync, randomBytes, createCipheriv, createDecipheriv, timingSafeEqual } from 'crypto';
 
 /**
  * 加密数据结构
@@ -9,12 +9,23 @@ export interface EncryptedData {
   authTag: string;     // Base64 编码的认证标签
 }
 
+export interface KdfOptions {
+  algorithm: 'pbkdf2-sha256';
+  iterations: number;
+  version: number;
+}
+
 /**
  * 加密引擎类
  * 负责密码哈希、密钥派生、数据加密和解密
  */
 export class EncryptionEngine {
-  private static readonly PBKDF2_ITERATIONS = 100000;
+  static readonly DEFAULT_KDF_OPTIONS: KdfOptions = {
+    algorithm: 'pbkdf2-sha256',
+    iterations: 310000,
+    version: 2
+  };
+
   private static readonly KEY_LENGTH = 32; // 256 bits for AES-256
   private static readonly SALT_LENGTH = 32;
   private static readonly IV_LENGTH = 16;
@@ -32,14 +43,19 @@ export class EncryptionEngine {
    * 使用 PBKDF2 算法对密码进行哈希
    * @param password 原始密码
    * @param salt 盐值（Base64 编码）
+   * @param iterations PBKDF2 迭代次数；默认使用当前安全参数
    * @returns Base64 编码的密码哈希
    */
-  hashPassword(password: string, salt: string): string {
+  hashPassword(
+    password: string,
+    salt: string,
+    iterations = EncryptionEngine.DEFAULT_KDF_OPTIONS.iterations
+  ): string {
     const saltBuffer = Buffer.from(salt, 'base64');
     const hash = pbkdf2Sync(
       password,
       saltBuffer,
-      EncryptionEngine.PBKDF2_ITERATIONS,
+      iterations,
       EncryptionEngine.KEY_LENGTH,
       'sha256'
     );
@@ -51,11 +67,23 @@ export class EncryptionEngine {
    * @param password 待验证的密码
    * @param hash 存储的密码哈希（Base64 编码）
    * @param salt 盐值（Base64 编码）
+   * @param iterations 存储该哈希时使用的 PBKDF2 迭代次数
    * @returns 密码是否匹配
    */
-  verifyPassword(password: string, hash: string, salt: string): boolean {
-    const computedHash = this.hashPassword(password, salt);
-    return computedHash === hash;
+  verifyPassword(
+    password: string,
+    hash: string,
+    salt: string,
+    iterations = EncryptionEngine.DEFAULT_KDF_OPTIONS.iterations
+  ): boolean {
+    const computedHash = Buffer.from(this.hashPassword(password, salt, iterations), 'base64');
+    const storedHash = Buffer.from(hash, 'base64');
+
+    if (computedHash.length !== storedHash.length) {
+      return false;
+    }
+
+    return timingSafeEqual(computedHash, storedHash);
   }
 
   /**
@@ -63,14 +91,19 @@ export class EncryptionEngine {
    * 使用 PBKDF2 算法派生 AES-256 密钥
    * @param password 用户密码
    * @param salt 盐值（Base64 编码）
+   * @param iterations PBKDF2 迭代次数；必须与创建/验证配置一致
    * @returns 派生的密钥 Buffer
    */
-  deriveKey(password: string, salt: string): Buffer {
+  deriveKey(
+    password: string,
+    salt: string,
+    iterations = EncryptionEngine.DEFAULT_KDF_OPTIONS.iterations
+  ): Buffer {
     const saltBuffer = Buffer.from(salt, 'base64');
     return pbkdf2Sync(
       password,
       saltBuffer,
-      EncryptionEngine.PBKDF2_ITERATIONS,
+      iterations,
       EncryptionEngine.KEY_LENGTH,
       'sha256'
     );
