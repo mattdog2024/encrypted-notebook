@@ -1,9 +1,10 @@
 import { app, BrowserWindow, ipcMain } from 'electron';
 import path from 'path';
-import { DatabaseService } from './database-service';
+import { DatabaseService, Note } from './database-service';
 import { EncryptionEngine } from './encryption-engine';
 import { PasswordService } from './password-service';
 import { AutoClassifier } from './auto-classifier';
+import { serializeRichText } from './rich-text-serializer';
 
 let mainWindow: BrowserWindow | null = null;
 
@@ -24,7 +25,7 @@ if (!gotTheLock) {
   app.quit();
 } else {
   // 当第二个实例尝试启动时，聚焦到第一个实例的窗口
-  app.on('second-instance', (event, commandLine, workingDirectory) => {
+  app.on('second-instance', () => {
     if (mainWindow) {
       if (mainWindow.isMinimized()) {
         mainWindow.restore();
@@ -96,6 +97,81 @@ app.on('window-all-closed', () => {
   }
 });
 
+app.on('before-quit', () => {
+  currentEncryptionKey = null;
+  databaseService?.close();
+});
+
+function ensureAuthenticated(): Buffer {
+  if (!currentEncryptionKey) {
+    throw new Error('Not authenticated');
+  }
+
+  return currentEncryptionKey;
+}
+
+function normalizePassword(password: string): string {
+  if (typeof password !== 'string') {
+    throw new Error('Password must be a string');
+  }
+
+  return password;
+}
+
+function validateOptionalId(value: unknown, fieldName: string): string | null {
+  if (value === undefined || value === null || value === '') {
+    return null;
+  }
+
+  if (typeof value !== 'string' || value.length > 100) {
+    throw new Error(`${fieldName} is invalid`);
+  }
+
+  return value;
+}
+
+function getLockSecondsForAttempts(attempts: number): number | null {
+  if (attempts >= 10) {
+    return 30 * 60;
+  }
+
+  if (attempts >= 8) {
+    return 5 * 60;
+  }
+
+  if (attempts >= 5) {
+    return 60;
+  }
+
+  if (attempts >= 3) {
+    return 30;
+  }
+
+  return null;
+}
+
+function decryptNotes(notes: Note[], key: Buffer): Note[] {
+  const encryptedNotes = databaseService.getAllNotesEncryptedData();
+  const encryptedDataById = new Map(encryptedNotes.map(note => [note.id, note.encryptedData]));
+
+  return notes.map(note => {
+    const encryptedData = encryptedDataById.get(note.id);
+    if (encryptedData) {
+      note.content = encryptionEngine.decrypt(encryptedData, key);
+    }
+    return note;
+  });
+}
+
+function decryptNoteById(note: Note, key: Buffer): Note {
+  const encryptedData = databaseService.getNoteEncryptedDataById(note.id);
+  if (encryptedData) {
+    note.content = encryptionEngine.decrypt(encryptedData.encryptedData, key);
+  }
+
+  return note;
+}
+
 // ==================== 认证相关 IPC 处理器 ====================
 
 /**
@@ -103,10 +179,12 @@ app.on('window-all-closed', () => {
  */
 function registerAuthHandlers() {
   // 创建密码
-  ipcMain.handle('auth:create-password', async (event, password: string) => {
+  ipcMain.handle('auth:create-password', async (_event, password: string) => {
     try {
+      const normalizedPassword = normalizePassword(password);
+
       // 验证密码强度
-      if (password.length < 8) {
+      if (normalizedPassword.length < 8) {
         return { success: false, error: 'Password must be at least 8 characters long' };
       }
 
@@ -116,20 +194,24 @@ function registerAuthHandlers() {
         return { success: false, error: 'Password already exists' };
       }
 
+      const kdfOptions = EncryptionEngine.DEFAULT_KDF_OPTIONS;
+
       // 生成盐值和密码哈希
       const salt = encryptionEngine.generateSalt();
-      const passwordHash = encryptionEngine.hashPassword(password, salt);
+      const passwordHash = encryptionEngine.hashPassword(normalizedPassword, salt, kdfOptions.iterations);
 
-      // 派生加密密钥
-      const encryptionKey = encryptionEngine.deriveKey(password, salt);
+      // 派生加密密钥；密钥只保存在当前进程内存中，不写入数据库。
+      const encryptionKey = encryptionEngine.deriveKey(normalizedPassword, salt, kdfOptions.iterations);
 
       // 保存用户配置
       databaseService.saveUserConfig({
         passwordHash,
         salt,
-        encryptionKey: encryptionKey.toString('base64'),
         failedAttempts: 0,
-        lockUntil: null
+        lockUntil: null,
+        kdfAlgorithm: kdfOptions.algorithm,
+        kdfIterations: kdfOptions.iterations,
+        kdfVersion: kdfOptions.version
       });
 
       // 设置当前会话的加密密钥
@@ -145,8 +227,9 @@ function registerAuthHandlers() {
   });
 
   // 验证密码
-  ipcMain.handle('auth:verify-password', async (event, password: string) => {
+  ipcMain.handle('auth:verify-password', async (_event, password: string) => {
     try {
+      const normalizedPassword = normalizePassword(password);
       const config = databaseService.getUserConfig();
       if (!config) {
         return { success: false, error: 'No password configured' };
@@ -161,33 +244,34 @@ function registerAuthHandlers() {
         };
       }
 
-      // 验证密码
-      const isValid = encryptionEngine.verifyPassword(password, config.passwordHash, config.salt);
+      // 验证密码，使用配置中的 KDF 参数以兼容旧数据库
+      const isValid = encryptionEngine.verifyPassword(
+        normalizedPassword,
+        config.passwordHash,
+        config.salt,
+        config.kdfIterations
+      );
 
       if (isValid) {
         // 重置失败次数
         databaseService.updateFailedAttempts(0, null);
 
         // 设置当前会话的加密密钥
-        currentEncryptionKey = encryptionEngine.deriveKey(password, config.salt);
+        currentEncryptionKey = encryptionEngine.deriveKey(normalizedPassword, config.salt, config.kdfIterations);
 
         return { success: true };
       } else {
-        // 增加失败次数
+        // 增加失败次数并使用指数式退避锁定
         const newFailedAttempts = config.failedAttempts + 1;
-        let lockUntil: Date | null = null;
-
-        // 如果失败3次，锁定30秒
-        if (newFailedAttempts >= 3) {
-          lockUntil = new Date(Date.now() + 30000); // 30秒
-        }
+        const lockSeconds = getLockSecondsForAttempts(newFailedAttempts);
+        const lockUntil = lockSeconds ? new Date(Date.now() + lockSeconds * 1000) : null;
 
         databaseService.updateFailedAttempts(newFailedAttempts, lockUntil);
 
         return {
           success: false,
           error: lockUntil
-            ? 'Too many failed attempts. Account locked for 30 seconds'
+            ? `Too many failed attempts. Account locked for ${lockSeconds} seconds`
             : `Incorrect password. ${3 - newFailedAttempts} attempts remaining`
         };
       }
@@ -200,20 +284,23 @@ function registerAuthHandlers() {
   });
 
   // 修改密码
-  ipcMain.handle('auth:change-password', async (event, oldPassword: string, newPassword: string) => {
+  ipcMain.handle('auth:change-password', async (_event, oldPassword: string, newPassword: string) => {
     try {
+      const normalizedOldPassword = normalizePassword(oldPassword);
+      const normalizedNewPassword = normalizePassword(newPassword);
+
       // 验证新密码强度
-      if (newPassword.length < 8) {
+      if (normalizedNewPassword.length < 8) {
         return { success: false, error: 'New password must be at least 8 characters long' };
       }
 
       // 使用密码服务修改密码
-      passwordService.changePassword(oldPassword, newPassword);
+      passwordService.changePassword(normalizedOldPassword, normalizedNewPassword);
 
       // 更新当前会话的加密密钥
       const config = databaseService.getUserConfig();
       if (config) {
-        currentEncryptionKey = encryptionEngine.deriveKey(newPassword, config.salt);
+        currentEncryptionKey = encryptionEngine.deriveKey(normalizedNewPassword, config.salt, config.kdfIterations);
       }
 
       return { success: true };
@@ -234,7 +321,7 @@ function registerAuthHandlers() {
         isLoggedIn: currentEncryptionKey !== null,
         needsSetup: config === null
       };
-    } catch (error) {
+    } catch {
       return {
         isLoggedIn: false,
         needsSetup: true
@@ -250,26 +337,31 @@ function registerAuthHandlers() {
  */
 function registerNoteHandlers() {
   // 创建笔记
-  ipcMain.handle('notes:create', async (event, noteData: any) => {
+  ipcMain.handle('notes:create', async (_event, noteData: any) => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
+      const key = ensureAuthenticated();
+
+      if (!noteData || typeof noteData !== 'object') {
+        throw new Error('Invalid note data');
       }
 
       // 验证标题不为空
-      if (!noteData.title || noteData.title.trim().length === 0) {
+      if (typeof noteData.title !== 'string' || noteData.title.trim().length === 0) {
         throw new Error('Note title cannot be empty');
       }
 
+      const content = serializeRichText(typeof noteData.content === 'string' ? noteData.content : '');
+      const categoryId = validateOptionalId(noteData.categoryId, 'Category ID');
+
       // 加密笔记内容
-      const encryptedData = encryptionEngine.encrypt(noteData.content || '', currentEncryptionKey);
+      const encryptedData = encryptionEngine.encrypt(content, key);
 
       // 创建笔记
       const note = databaseService.createNote(
         {
           title: noteData.title,
-          content: noteData.content || '',
-          categoryId: noteData.categoryId || null
+          content,
+          categoryId
         },
         encryptedData
       );
@@ -281,48 +373,52 @@ function registerNoteHandlers() {
   });
 
   // 更新笔记
-  ipcMain.handle('notes:update', async (event, id: string, updates: any) => {
+  ipcMain.handle('notes:update', async (_event, id: string, updates: any) => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
+      const key = ensureAuthenticated();
+
+      if (typeof id !== 'string' || !id) {
+        throw new Error('Invalid note id');
+      }
+
+      if (!updates || typeof updates !== 'object') {
+        throw new Error('Invalid note updates');
       }
 
       // 验证标题不为空（如果更新了标题）
-      if (updates.title !== undefined && updates.title.trim().length === 0) {
+      if (updates.title !== undefined && (typeof updates.title !== 'string' || updates.title.trim().length === 0)) {
         throw new Error('Note title cannot be empty');
       }
 
-      // 如果更新了内容，需要重新加密
+      const normalizedUpdates: Partial<Omit<Note, 'id' | 'createdAt' | 'updatedAt'>> = {};
+
+      if (updates.title !== undefined) {
+        normalizedUpdates.title = updates.title;
+      }
+
+      if (updates.categoryId !== undefined) {
+        normalizedUpdates.categoryId = validateOptionalId(updates.categoryId, 'Category ID');
+      }
+
+      // 如果更新了内容，需要清理并重新加密
       let encryptedData;
       if (updates.content !== undefined) {
-        encryptedData = encryptionEngine.encrypt(updates.content, currentEncryptionKey);
+        normalizedUpdates.content = serializeRichText(typeof updates.content === 'string' ? updates.content : '');
+        encryptedData = encryptionEngine.encrypt(normalizedUpdates.content, key);
       }
 
       // 更新笔记
-      const note = databaseService.updateNote(id, updates, encryptedData);
-
-      // 解密内容返回给前端
-      const dbNote = databaseService.getNoteById(id);
-      if (dbNote) {
-        const encData = databaseService.getAllNotesEncryptedData().find(n => n.id === id);
-        if (encData) {
-          note.content = encryptionEngine.decrypt(encData.encryptedData, currentEncryptionKey);
-        }
-      }
-
-      return note;
+      const note = databaseService.updateNote(id, normalizedUpdates, encryptedData);
+      return decryptNoteById(note, key);
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to update note');
     }
   });
 
   // 删除笔记
-  ipcMain.handle('notes:delete', async (event, id: string) => {
+  ipcMain.handle('notes:delete', async (_event, id: string) => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
-
+      ensureAuthenticated();
       databaseService.deleteNote(id);
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to delete note');
@@ -330,24 +426,16 @@ function registerNoteHandlers() {
   });
 
   // 根据 ID 获取笔记
-  ipcMain.handle('notes:get-by-id', async (event, id: string) => {
+  ipcMain.handle('notes:get-by-id', async (_event, id: string) => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
+      const key = ensureAuthenticated();
 
       const note = databaseService.getNoteById(id);
       if (!note) {
         return null;
       }
 
-      // 解密内容
-      const encData = databaseService.getAllNotesEncryptedData().find(n => n.id === id);
-      if (encData) {
-        note.content = encryptionEngine.decrypt(encData.encryptedData, currentEncryptionKey);
-      }
-
-      return note;
+      return decryptNoteById(note, key);
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to get note');
     }
@@ -356,90 +444,47 @@ function registerNoteHandlers() {
   // 获取所有笔记
   ipcMain.handle('notes:get-all', async () => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
-
+      const key = ensureAuthenticated();
       const notes = databaseService.getAllNotes();
-      const encryptedNotes = databaseService.getAllNotesEncryptedData();
-
-      // 解密所有笔记内容
-      return notes.map(note => {
-        const encData = encryptedNotes.find(n => n.id === note.id);
-        if (encData) {
-          note.content = encryptionEngine.decrypt(encData.encryptedData, currentEncryptionKey!);
-        }
-        return note;
-      });
+      return decryptNotes(notes, key);
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to get notes');
     }
   });
 
   // 搜索笔记
-  ipcMain.handle('notes:search', async (event, query: string) => {
+  ipcMain.handle('notes:search', async (_event, query: string) => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
+      const key = ensureAuthenticated();
+
+      if (typeof query !== 'string') {
+        throw new Error('Invalid search query');
       }
 
       const notes = databaseService.searchNotes(query);
-      const encryptedNotes = databaseService.getAllNotesEncryptedData();
-
-      // 解密所有笔记内容
-      return notes.map(note => {
-        const encData = encryptedNotes.find(n => n.id === note.id);
-        if (encData) {
-          note.content = encryptionEngine.decrypt(encData.encryptedData, currentEncryptionKey!);
-        }
-        return note;
-      });
+      return decryptNotes(notes, key);
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to search notes');
     }
   });
 
   // 根据分类获取笔记
-  ipcMain.handle('notes:get-by-category', async (event, categoryId: string) => {
+  ipcMain.handle('notes:get-by-category', async (_event, categoryId: string) => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
-
+      const key = ensureAuthenticated();
       const notes = databaseService.getNotesByCategory(categoryId);
-      const encryptedNotes = databaseService.getAllNotesEncryptedData();
-
-      // 解密所有笔记内容
-      return notes.map(note => {
-        const encData = encryptedNotes.find(n => n.id === note.id);
-        if (encData) {
-          note.content = encryptionEngine.decrypt(encData.encryptedData, currentEncryptionKey!);
-        }
-        return note;
-      });
+      return decryptNotes(notes, key);
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to get notes by category');
     }
   });
 
   // 根据标签获取笔记
-  ipcMain.handle('notes:get-by-tag', async (event, tagId: string) => {
+  ipcMain.handle('notes:get-by-tag', async (_event, tagId: string) => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
-
+      const key = ensureAuthenticated();
       const notes = databaseService.getNotesByTag(tagId);
-      const encryptedNotes = databaseService.getAllNotesEncryptedData();
-
-      // 解密所有笔记内容
-      return notes.map(note => {
-        const encData = encryptedNotes.find(n => n.id === note.id);
-        if (encData) {
-          note.content = encryptionEngine.decrypt(encData.encryptedData, currentEncryptionKey!);
-        }
-        return note;
-      });
+      return decryptNotes(notes, key);
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to get notes by tag');
     }
@@ -453,12 +498,9 @@ function registerNoteHandlers() {
  */
 function registerCategoryHandlers() {
   // 创建分类
-  ipcMain.handle('categories:create', async (event, name: string) => {
+  ipcMain.handle('categories:create', async (_event, name: string) => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
-
+      ensureAuthenticated();
       return databaseService.createCategory(name);
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to create category');
@@ -466,12 +508,9 @@ function registerCategoryHandlers() {
   });
 
   // 更新分类
-  ipcMain.handle('categories:update', async (event, id: string, name: string) => {
+  ipcMain.handle('categories:update', async (_event, id: string, name: string) => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
-
+      ensureAuthenticated();
       return databaseService.updateCategory(id, name);
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to update category');
@@ -479,12 +518,9 @@ function registerCategoryHandlers() {
   });
 
   // 删除分类
-  ipcMain.handle('categories:delete', async (event, id: string) => {
+  ipcMain.handle('categories:delete', async (_event, id: string) => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
-
+      ensureAuthenticated();
       databaseService.deleteCategory(id);
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to delete category');
@@ -494,10 +530,7 @@ function registerCategoryHandlers() {
   // 获取所有分类
   ipcMain.handle('categories:get-all', async () => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
-
+      ensureAuthenticated();
       return databaseService.getAllCategories();
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to get categories');
@@ -512,12 +545,9 @@ function registerCategoryHandlers() {
  */
 function registerTagHandlers() {
   // 创建标签
-  ipcMain.handle('tags:create', async (event, name: string) => {
+  ipcMain.handle('tags:create', async (_event, name: string) => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
-
+      ensureAuthenticated();
       return databaseService.createTag(name);
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to create tag');
@@ -525,12 +555,9 @@ function registerTagHandlers() {
   });
 
   // 删除标签
-  ipcMain.handle('tags:delete', async (event, id: string) => {
+  ipcMain.handle('tags:delete', async (_event, id: string) => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
-
+      ensureAuthenticated();
       databaseService.deleteTag(id);
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to delete tag');
@@ -540,10 +567,7 @@ function registerTagHandlers() {
   // 获取所有标签
   ipcMain.handle('tags:get-all', async () => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
-
+      ensureAuthenticated();
       return databaseService.getAllTags();
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to get tags');
@@ -551,12 +575,9 @@ function registerTagHandlers() {
   });
 
   // 根据笔记 ID 获取标签
-  ipcMain.handle('tags:get-by-note-id', async (event, noteId: string) => {
+  ipcMain.handle('tags:get-by-note-id', async (_event, noteId: string) => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
-
+      ensureAuthenticated();
       return databaseService.getTagsByNoteId(noteId);
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to get tags for note');
@@ -564,12 +585,9 @@ function registerTagHandlers() {
   });
 
   // 为笔记添加标签
-  ipcMain.handle('tags:add-to-note', async (event, noteId: string, tagId: string) => {
+  ipcMain.handle('tags:add-to-note', async (_event, noteId: string, tagId: string) => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
-
+      ensureAuthenticated();
       databaseService.addTagToNote(noteId, tagId);
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to add tag to note');
@@ -577,12 +595,9 @@ function registerTagHandlers() {
   });
 
   // 从笔记中移除标签
-  ipcMain.handle('tags:remove-from-note', async (event, noteId: string, tagId: string) => {
+  ipcMain.handle('tags:remove-from-note', async (_event, noteId: string, tagId: string) => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
-
+      ensureAuthenticated();
       databaseService.removeTagFromNote(noteId, tagId);
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to remove tag from note');
@@ -597,12 +612,9 @@ function registerTagHandlers() {
  */
 function registerAutoClassifyHandlers() {
   // 分析笔记内容
-  ipcMain.handle('auto-classify:analyze', async (event, title: string, content: string) => {
+  ipcMain.handle('auto-classify:analyze', async (_event, title: string, content: string) => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
-
+      ensureAuthenticated();
       return autoClassifier.analyze(title, content);
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to analyze note');
@@ -610,13 +622,10 @@ function registerAutoClassifyHandlers() {
   });
 
   // 添加关键词规则
-  ipcMain.handle('auto-classify:add-keyword-rule', async (event, keyword: string, categoryId: string, tagIds: string[]) => {
+  ipcMain.handle('auto-classify:add-keyword-rule', async (_event, keyword: string, categoryId: string, tagIds: string[]) => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
-
-      autoClassifier.addKeywordRule(keyword, categoryId, tagIds);
+      ensureAuthenticated();
+      autoClassifier.addKeywordRule(keyword, categoryId, Array.isArray(tagIds) ? tagIds : []);
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to add keyword rule');
     }
@@ -625,9 +634,7 @@ function registerAutoClassifyHandlers() {
   // 初始化测试数据
   ipcMain.handle('auto-classify:init-test-data', async () => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
+      ensureAuthenticated();
 
       // 1. 创建分类
       const workCategory = databaseService.createCategory('工作');
@@ -692,10 +699,7 @@ function registerAutoClassifyHandlers() {
   // 获取关键词规则（用于调试）
   ipcMain.handle('auto-classify:get-keyword-rules', async () => {
     try {
-      if (!currentEncryptionKey) {
-        throw new Error('Not authenticated');
-      }
-
+      ensureAuthenticated();
       return autoClassifier.getKeywordRules();
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : 'Failed to get keyword rules');

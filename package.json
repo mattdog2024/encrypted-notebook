@@ -1,6 +1,6 @@
 {
   "name": "encrypted-notebook",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "加密随身记事本 - 安全的个人笔记应用",
   "main": "dist/main/main.js",
   "scripts": {

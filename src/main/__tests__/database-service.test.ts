@@ -29,7 +29,9 @@ describe('DatabaseService', () => {
       const config = {
         passwordHash: 'test-hash',
         salt: 'test-salt',
-        encryptionKey: 'test-key',
+        kdfAlgorithm: 'pbkdf2-sha256' as const,
+      kdfIterations: EncryptionEngine.DEFAULT_KDF_OPTIONS.iterations,
+      kdfVersion: EncryptionEngine.DEFAULT_KDF_OPTIONS.version,
         failedAttempts: 0,
         lockUntil: null
       };
@@ -40,7 +42,9 @@ describe('DatabaseService', () => {
       expect(retrieved).not.toBeNull();
       expect(retrieved?.passwordHash).toBe(config.passwordHash);
       expect(retrieved?.salt).toBe(config.salt);
-      expect(retrieved?.encryptionKey).toBe(config.encryptionKey);
+      expect(retrieved?.kdfAlgorithm).toBe(config.kdfAlgorithm);
+      expect(retrieved?.kdfIterations).toBe(config.kdfIterations);
+      expect(retrieved?.kdfVersion).toBe(config.kdfVersion);
       expect(retrieved?.failedAttempts).toBe(0);
       expect(retrieved?.lockUntil).toBeNull();
     });
@@ -49,7 +53,9 @@ describe('DatabaseService', () => {
       const config = {
         passwordHash: 'test-hash',
         salt: 'test-salt',
-        encryptionKey: 'test-key',
+        kdfAlgorithm: 'pbkdf2-sha256' as const,
+      kdfIterations: EncryptionEngine.DEFAULT_KDF_OPTIONS.iterations,
+      kdfVersion: EncryptionEngine.DEFAULT_KDF_OPTIONS.version,
         failedAttempts: 0,
         lockUntil: null
       };

@@ -24,7 +24,9 @@ describe('PasswordService', () => {
     databaseService.saveUserConfig({
       passwordHash,
       salt,
-      encryptionKey: 'dummy-key',
+      kdfAlgorithm: 'pbkdf2-sha256' as const,
+      kdfIterations: EncryptionEngine.DEFAULT_KDF_OPTIONS.iterations,
+      kdfVersion: EncryptionEngine.DEFAULT_KDF_OPTIONS.version,
       failedAttempts: 0,
       lockUntil: null
     });
